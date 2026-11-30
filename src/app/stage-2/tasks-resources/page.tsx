@@ -2,9 +2,9 @@ import Link from "next/link";
 import Topbar from "@/components/Topbar";
 import TaskPlanView from "@/components/TaskPlanView";
 import { listBlockInputs } from "@/lib/buildingBlocksDb";
-import { listEstimates } from "@/lib/taskPlanDb";
+import { listTaskRecords } from "@/lib/taskPlanDb";
 import type { BlockInput } from "@/lib/buildingBlocks";
-import type { Estimates } from "@/lib/taskPlan";
+import type { TaskRecords } from "@/lib/taskPlan";
 
 export const metadata = {
   title: "4 · Updated Backlog Tasks & Resources · Shift",
@@ -14,9 +14,9 @@ export const dynamic = "force-dynamic";
 /** Phase 2 · 4 — the updated backlog: every task it takes to build the architecture, and its cost. */
 export default async function Stage2TasksResourcesPage() {
   let inputs: BlockInput[] = [];
-  let estimates: Estimates = {};
+  let records: TaskRecords = {};
   try {
-    [inputs, estimates] = await Promise.all([listBlockInputs(), listEstimates()]);
+    [inputs, records] = await Promise.all([listBlockInputs(), listTaskRecords()]);
   } catch {
     // Keep the page usable even if the DB is unreachable: the architecture's tasks still show.
   }
@@ -58,12 +58,13 @@ export default async function Stage2TasksResourcesPage() {
             <Link href="/stage-2/backlog" className={link}>
               2 · Backlog
             </Link>{" "}
-            that each layer answers — and what each one costs: development time, people and what
-            it needs.
+            that each layer answers — and what each one costs: a low and a high estimate in
+            person-weeks, the people and what it needs. Add items, edit them, and set status and
+            priority right here.
           </p>
         </header>
 
-        <TaskPlanView initialInputs={inputs} initialEstimates={estimates} />
+        <TaskPlanView initialInputs={inputs} initialRecords={records} />
       </main>
     </div>
   );

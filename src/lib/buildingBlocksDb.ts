@@ -17,7 +17,7 @@ import {
   type BlockInputRow,
 } from "./buildingBlocks";
 
-function genId(prefix: string): string {
+export function genId(prefix: string): string {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}${Math.random()
     .toString(36)
     .slice(2, 6)}`;

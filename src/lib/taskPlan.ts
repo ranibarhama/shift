@@ -1,17 +1,19 @@
 /**
  * Phase 2 · 4 · Updated Backlog Tasks & Resources — the task plan: everything it
- * takes to build the architecture from step 3. Two sources, grouped by the
+ * takes to build the architecture from step 3. Three sources, grouped by the
  * architecture's layers (the six Ignis frames, then the continuous platform track):
  *   - tasks that come out of the architecture itself (ARCH_TASKS, below);
- *   - items from the step 2 backlog that a layer answers (BACKLOG_LAYER).
- * Each task can carry an estimate: person-days per role, what it needs, notes.
+ *   - items from the step 2 backlog that a layer answers (BACKLOG_LAYER);
+ *   - items added on the page.
+ * Every task can be edited on the page: its wording, its layer, a status, a
+ * priority, and an estimate — a low and a high number of person-weeks per role.
  * Client-safe (plain data + pure helpers).
  */
 
 import { BUILDING_BLOCKS, type BlockInput } from "./buildingBlocks";
 import { IGNIS_LAYERS } from "./ignisFrames";
 
-/** Who the work lands on. Effort is estimated in person-days per role. */
+/** Who the work lands on. Effort is estimated in person-weeks per role. */
 export const ROLES = [
   { key: "rnd", label: "R&D" },
   { key: "product", label: "Product" },
@@ -23,9 +25,35 @@ export const ROLES = [
 
 export type RoleKey = (typeof ROLES)[number]["key"];
 
-export const MAX_DAYS = 999;
+/** Where a task stands. Stored with the task — rename `label` freely, never `key`. */
+export const STATUSES = [
+  { key: "todo", label: "Not started" },
+  { key: "in_progress", label: "In progress" },
+  { key: "blocked", label: "Blocked" },
+  { key: "done", label: "Done" },
+] as const;
+
+export type StatusKey = (typeof STATUSES)[number]["key"];
+
+/** How much a task matters, most urgent first. A task can also have no priority yet. */
+export const PRIORITIES = [
+  { key: 0, label: "P0", name: "Critical" },
+  { key: 1, label: "P1", name: "High" },
+  { key: 2, label: "P2", name: "Medium" },
+  { key: 3, label: "P3", name: "Low" },
+] as const;
+
+export type Priority = (typeof PRIORITIES)[number]["key"];
+
+export const MAX_WEEKS = 500;
+export const MAX_TITLE = 200;
+export const MAX_DETAIL = 400;
 export const MAX_NEEDS = 400;
 export const MAX_NOTES = 600;
+/** How many items can be added on the page — a guard, not a target. */
+export const MAX_ADDED = 300;
+/** Estimates saved before the range existed were in person-days. */
+const DAYS_PER_WEEK = 5;
 
 /** A layer of the architecture: 1–6 are the Ignis frames, 7 the platform track. 0 = not tied to a layer. */
 export const LAYER_COUNT = IGNIS_LAYERS.length;
@@ -35,7 +63,7 @@ export function isLayer(v: unknown): v is number {
 }
 
 export type ArchTask = {
-  /** Stored with the estimate — reword `title` / `detail` freely, never the id. */
+  /** Stored with what's saved for the task — reword `title` / `detail` freely, never the id. */
   id: string;
   layer: number;
   title: string;
@@ -255,17 +283,11 @@ export const ARCH_TASKS: ArchTask[] = [
   },
 ];
 
-const ARCH_IDS = new Set(ARCH_TASKS.map((t) => t.id));
-
-export function isArchTaskId(id: string): boolean {
-  return ARCH_IDS.has(id);
-}
-
 /**
  * Step 2 backlog items (by entry id) → the layer that answers them. An item that
  * isn't listed — one this architecture doesn't answer, or one added after this was
- * written — starts as "not tied to a layer". Anyone can move an item on the page;
- * that choice is saved with its estimate and wins over this default.
+ * written — starts out of the plan. Anyone can move an item on the page; that
+ * choice is saved with the task and wins over this default.
  */
 export const BACKLOG_LAYER: Record<string, number> = {
   // 2 · Ideas from product memory
@@ -293,44 +315,107 @@ export const BACKLOG_LAYER: Record<string, number> = {
   blk_q3km3vtl1jte: 7, // AI first development KPIs dashboard
 };
 
-/** A task's estimate — the costing template. */
-export type Estimate = {
-  /** Person-days per role. A role with no work on the task is left out. */
-  days: Partial<Record<RoleKey, number>>;
+/** Person-weeks per role. A role is listed when its high estimate is above zero. */
+export type Effort = Partial<Record<RoleKey, number>>;
+
+/** What can be edited on a task. */
+export type TaskFields = {
+  /** The task's wording. null = as the architecture / the step 2 backlog has it. An added item always has a title. */
+  title: string | null;
+  detail: string | null;
+  /** The layer it sits in (0 = out of the plan). null = where it sits by default. */
+  layer: number | null;
+  status: StatusKey;
+  priority: Priority | null;
+  /** The estimate, as a range: low and high person-weeks per role. */
+  low: Effort;
+  high: Effort;
   /** What the task needs besides people: tools, licences, access, vendors, budget. */
   needs: string;
   notes: string;
-  /** Already in place — kept on the list, left out of the effort still to spend. */
-  done: boolean;
-  /** Backlog items only: the layer it was moved to (0 = not tied). null = the default. */
-  layer: number | null;
+};
+
+/** What's saved for a task. */
+export type TaskRecord = TaskFields & {
+  /** Items added on the page: when, and by whom. */
+  createdAt: number | null;
+  createdBy: string;
   updatedBy: string;
   updatedAt: number;
 };
 
-export type Estimates = Record<string, Estimate>;
+export type TaskRecords = Record<string, TaskRecord>;
 
-/** What the page sends when saving an estimate. */
-export type EstimateInput = Pick<Estimate, "days" | "needs" | "notes" | "done" | "layer">;
+/** What the page sends when saving: only the fields that changed. */
+export type TaskPatch = Partial<TaskFields>;
 
-export function totalDays(e: Pick<Estimate, "days"> | undefined): number {
-  if (!e) return 0;
-  return ROLES.reduce((n, r) => n + (e.days[r.key] ?? 0), 0);
+/** A task nobody has touched yet. */
+export const BLANK_FIELDS: TaskFields = {
+  title: null,
+  detail: null,
+  layer: null,
+  status: "todo",
+  priority: null,
+  low: {},
+  high: {},
+  needs: "",
+  notes: "",
+};
+
+const STATUS_KEYS = new Set<string>(STATUSES.map((s) => s.key));
+
+export function isStatus(v: unknown): v is StatusKey {
+  return typeof v === "string" && STATUS_KEYS.has(v);
 }
 
-/** "3", "2.5" — person-days without trailing zeros. */
-export function fmtDays(n: number): string {
-  return String(Math.round(n * 100) / 100);
+export function isPriority(v: unknown): v is Priority {
+  return typeof v === "number" && PRIORITIES.some((p) => p.key === v);
 }
+
+/** Items added on the page carry this prefix; the rest are architecture tasks or step 2 entries. */
+export const ADDED_PREFIX = "tsk_";
+
+export function isAddedTaskId(id: string): boolean {
+  return id.startsWith(ADDED_PREFIX);
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+/** A task's whole estimate: low and high person-weeks, all roles together. */
+export function taskRange(t: Pick<TaskFields, "low" | "high"> | undefined): { low: number; high: number } {
+  if (!t) return { low: 0, high: 0 };
+  let low = 0;
+  let high = 0;
+  for (const r of ROLES) {
+    low += t.low[r.key] ?? 0;
+    high += t.high[r.key] ?? 0;
+  }
+  return { low: round2(low), high: round2(high) };
+}
+
+/** "3", "2.5" — person-weeks without trailing zeros. */
+export function fmtWeeks(n: number): string {
+  return String(round2(n));
+}
+
+/** "2–3.5", or "2" when low and high agree. Empty when there's no estimate. */
+export function fmtRange(low: number, high: number): string {
+  if (!(high > 0)) return "";
+  return round2(low) === round2(high) ? fmtWeeks(high) : `${fmtWeeks(low)}–${fmtWeeks(high)}`;
+}
+
+export type TaskSource = "architecture" | "backlog" | "added";
 
 export type PlanTask = {
   id: string;
-  /** "2.3" — layer, then position in it. Empty for items not tied to a layer. */
+  /** "2.3" — layer, then position in it. Empty for items out of the plan. */
   num: string;
   layer: number;
   title: string;
   detail: string;
-  source: "architecture" | "backlog";
+  source: TaskSource;
+  /** Architecture and backlog tasks: the wording before anyone edited it here. */
+  original?: { title: string; detail: string };
   /** The step 2 entry behind a backlog task. */
   input?: BlockInput;
 };
@@ -338,70 +423,219 @@ export type PlanTask = {
 export type Plan = {
   /** Tasks per layer, in frame order (index 0 = layer 1). */
   layers: PlanTask[][];
-  /** Step 2 backlog items not tied to a layer. */
+  /** Items out of the plan: not tied to a layer, or moved out. */
   loose: PlanTask[];
 };
 
 const BLOCK_ORDER = new Map<string, number>(BUILDING_BLOCKS.map((b, i) => [b.key, i]));
+const HOME_LAYER = new Map<string, number>(ARCH_TASKS.map((t) => [t.id, t.layer]));
 
-/** The whole plan: each layer's architecture tasks, then the backlog items it answers. */
-export function buildPlan(inputs: BlockInput[], estimates: Estimates): Plan {
-  const backlog = inputs
+/**
+ * The whole plan. In each layer: its own architecture tasks first (so their numbers
+ * stay put), then architecture tasks moved in from another layer, the backlog items
+ * it answers, and the items added on the page.
+ */
+export function buildPlan(inputs: BlockInput[], records: TaskRecords): Plan {
+  const placed = (id: string, fallback: number) => {
+    const moved = records[id]?.layer;
+    return isLayer(moved) ? moved : fallback;
+  };
+  const worded = (id: string, title: string, detail: string) => ({
+    title: records[id]?.title ?? title,
+    detail: records[id]?.detail ?? detail,
+    original: { title, detail },
+  });
+
+  const arch: PlanTask[] = ARCH_TASKS.map((t) => ({
+    id: t.id,
+    num: "",
+    layer: placed(t.id, t.layer),
+    ...worded(t.id, t.title, t.detail),
+    source: "architecture",
+  }));
+
+  const backlog: PlanTask[] = inputs
     .filter((e) => e.kind === "missing" || e.kind === "connect")
     .sort(
       (a, b) =>
         (BLOCK_ORDER.get(a.block) ?? 0) - (BLOCK_ORDER.get(b.block) ?? 0) || a.createdAt - b.createdAt
     )
-    .map((e) => {
-      const moved = estimates[e.id]?.layer;
-      return {
-        id: e.id,
-        num: "",
-        layer: isLayer(moved) ? moved : (BACKLOG_LAYER[e.id] ?? 0),
-        title: e.text,
-        detail: "",
-        source: "backlog" as const,
-        input: e,
-      };
-    });
+    .map((e) => ({
+      id: e.id,
+      num: "",
+      layer: placed(e.id, BACKLOG_LAYER[e.id] ?? 0),
+      ...worded(e.id, e.text, ""),
+      source: "backlog",
+      input: e,
+    }));
+
+  const added: PlanTask[] = Object.entries(records)
+    .filter(([id, r]) => isAddedTaskId(id) && !!r.title)
+    .sort(([a, x], [b, y]) => (x.createdAt ?? 0) - (y.createdAt ?? 0) || a.localeCompare(b))
+    .map(([id, r]) => ({
+      id,
+      num: "",
+      layer: isLayer(r.layer) ? r.layer : 0,
+      title: r.title!,
+      detail: r.detail ?? "",
+      source: "added",
+    }));
 
   const layers = IGNIS_LAYERS.map((_, i) => {
     const n = i + 1;
-    const tasks: PlanTask[] = [
-      ...ARCH_TASKS.filter((t) => t.layer === n).map((t) => ({ ...t, num: "", source: "architecture" as const })),
-      ...backlog.filter((t) => t.layer === n),
+    const here = (t: PlanTask) => t.layer === n;
+    const tasks = [
+      ...arch.filter((t) => here(t) && HOME_LAYER.get(t.id) === n),
+      ...arch.filter((t) => here(t) && HOME_LAYER.get(t.id) !== n),
+      ...backlog.filter(here),
+      ...added.filter(here),
     ];
     return tasks.map((t, j) => ({ ...t, num: `${n}.${j + 1}` }));
   });
 
-  return { layers, loose: backlog.filter((t) => t.layer === 0) };
+  return { layers, loose: [...arch, ...backlog, ...added].filter((t) => t.layer === 0) };
 }
 
-/** Cleans what the page sent. Returns an error message when something is off. */
-export function parseEstimateInput(
-  raw: Record<string, unknown>,
-  isBacklogItem: boolean
-): { ok: true; value: EstimateInput } | { ok: false; error: string } {
-  const days: Partial<Record<RoleKey, number>> = {};
-  const rawDays = (raw.days && typeof raw.days === "object" ? raw.days : {}) as Record<string, unknown>;
+type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** Person-weeks per role, as sent: every role that has a number, zeros included. */
+function parseEffort(raw: unknown, which: string): Parsed<Effort> {
+  const out: Effort = {};
+  const src = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   for (const r of ROLES) {
-    const v = rawDays[r.key];
+    const v = src[r.key];
     if (v === undefined || v === null || v === "") continue;
     const n = typeof v === "number" ? v : Number(v);
-    if (!Number.isFinite(n) || n < 0 || n > MAX_DAYS) {
-      return { ok: false, error: `${r.label}: enter 0–${MAX_DAYS} person-days` };
+    if (!Number.isFinite(n) || n < 0 || n > MAX_WEEKS) {
+      return { ok: false, error: `${r.label}, ${which}: enter 0–${MAX_WEEKS} person-weeks` };
     }
-    if (n > 0) days[r.key] = Math.round(n * 100) / 100;
+    out[r.key] = round2(n);
   }
-  const needs = typeof raw.needs === "string" ? raw.needs.trim() : "";
-  const notes = typeof raw.notes === "string" ? raw.notes.trim() : "";
-  if (needs.length > MAX_NEEDS) return { ok: false, error: `keep "what it needs" under ${MAX_NEEDS} characters` };
-  if (notes.length > MAX_NOTES) return { ok: false, error: `keep the notes under ${MAX_NOTES} characters` };
+  return { ok: true, value: out };
+}
 
-  let layer: number | null = null;
-  if (isBacklogItem && raw.layer !== undefined && raw.layer !== null) {
-    if (!isLayer(raw.layer)) return { ok: false, error: "unknown layer" };
-    layer = raw.layer;
+/**
+ * Lines the two ends of the range up, role by role: a role with one number gets it
+ * on both ends, and a role with no work is dropped.
+ */
+function pairEffort(low: Effort, high: Effort): Parsed<{ low: Effort; high: Effort }> {
+  const out = { low: {} as Effort, high: {} as Effort };
+  for (const r of ROLES) {
+    const l = low[r.key];
+    const h = high[r.key];
+    if (l === undefined && h === undefined) continue;
+    const lo = l ?? h!;
+    const hi = h ?? l!;
+    if (hi < lo) return { ok: false, error: `${r.label}: the high estimate is below the low one` };
+    if (hi > 0) {
+      out.low[r.key] = lo;
+      out.high[r.key] = hi;
+    }
   }
-  return { ok: true, value: { days, needs, notes, done: raw.done === true, layer } };
+  return { ok: true, value: out };
+}
+
+/**
+ * Applies what the page sent on top of what's saved: only the fields that were
+ * sent change. Returns an error message when something is off.
+ */
+export function applyPatch(
+  base: TaskFields,
+  raw: Record<string, unknown>,
+  opts: { titleRequired: boolean }
+): Parsed<TaskFields> {
+  const next: TaskFields = { ...base };
+
+  if ("title" in raw) {
+    const title = typeof raw.title === "string" ? raw.title.trim() : "";
+    if (title.length > MAX_TITLE) return { ok: false, error: `keep the title under ${MAX_TITLE} characters` };
+    // An empty title on an architecture or backlog task goes back to the original wording.
+    next.title = title || null;
+  }
+  if (opts.titleRequired && !next.title) return { ok: false, error: "give the item a title" };
+
+  if ("detail" in raw) {
+    if (raw.detail === null) next.detail = null;
+    else {
+      const detail = typeof raw.detail === "string" ? raw.detail.trim() : "";
+      if (detail.length > MAX_DETAIL) return { ok: false, error: `keep the detail under ${MAX_DETAIL} characters` };
+      next.detail = detail;
+    }
+  }
+
+  if ("layer" in raw) {
+    if (raw.layer === null) next.layer = null;
+    else if (isLayer(raw.layer)) next.layer = raw.layer;
+    else return { ok: false, error: "unknown layer" };
+  }
+
+  if ("status" in raw) {
+    if (!isStatus(raw.status)) return { ok: false, error: "unknown status" };
+    next.status = raw.status;
+  }
+
+  if ("priority" in raw) {
+    if (raw.priority === null) next.priority = null;
+    else if (isPriority(raw.priority)) next.priority = raw.priority;
+    else return { ok: false, error: "unknown priority" };
+  }
+
+  if ("low" in raw || "high" in raw) {
+    const low = "low" in raw ? parseEffort(raw.low, "low") : { ok: true as const, value: base.low };
+    if (!low.ok) return low;
+    const high = "high" in raw ? parseEffort(raw.high, "high") : { ok: true as const, value: base.high };
+    if (!high.ok) return high;
+    const pair = pairEffort(low.value, high.value);
+    if (!pair.ok) return pair;
+    next.low = pair.value.low;
+    next.high = pair.value.high;
+  }
+
+  if ("needs" in raw) {
+    const needs = typeof raw.needs === "string" ? raw.needs.trim() : "";
+    if (needs.length > MAX_NEEDS) return { ok: false, error: `keep "what it needs" under ${MAX_NEEDS} characters` };
+    next.needs = needs;
+  }
+  if ("notes" in raw) {
+    const notes = typeof raw.notes === "string" ? raw.notes.trim() : "";
+    if (notes.length > MAX_NOTES) return { ok: false, error: `keep the notes under ${MAX_NOTES} characters` };
+    next.notes = notes;
+  }
+
+  return { ok: true, value: next };
+}
+
+/**
+ * Reads a saved row, whatever version wrote it. Rows from before the range and
+ * the status carry person-days per role (`days`) and a `done` flag: the days
+ * become the same number of weeks on both ends, and done becomes the status.
+ * Anything unreadable falls back to blank rather than dropping the row.
+ */
+export function readStored(data: Record<string, unknown>): TaskFields {
+  const out: TaskFields = { ...BLANK_FIELDS };
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+
+  if (typeof data.title === "string" && data.title.trim()) out.title = data.title.trim().slice(0, MAX_TITLE);
+  if (typeof data.detail === "string") out.detail = data.detail.slice(0, MAX_DETAIL);
+  if (isLayer(data.layer)) out.layer = data.layer;
+  out.status = isStatus(data.status) ? data.status : data.done === true ? "done" : "todo";
+  if (isPriority(data.priority)) out.priority = data.priority;
+  out.needs = str(data.needs).slice(0, MAX_NEEDS);
+  out.notes = str(data.notes).slice(0, MAX_NOTES);
+
+  let low = parseEffort(data.low, "low");
+  let high = parseEffort(data.high, "high");
+  if (data.days && typeof data.days === "object" && !data.low && !data.high) {
+    const weeks: Record<string, number> = {};
+    for (const [k, v] of Object.entries(data.days as Record<string, unknown>)) {
+      if (typeof v === "number" && Number.isFinite(v)) weeks[k] = Math.min(v / DAYS_PER_WEEK, MAX_WEEKS);
+    }
+    low = high = parseEffort(weeks, "estimate");
+  }
+  const pair = low.ok && high.ok ? pairEffort(low.value, high.value) : null;
+  if (pair?.ok) {
+    out.low = pair.value.low;
+    out.high = pair.value.high;
+  }
+  return out;
 }
