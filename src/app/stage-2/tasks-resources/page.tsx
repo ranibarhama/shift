@@ -11,14 +11,14 @@ export const metadata = {
 };
 export const dynamic = "force-dynamic";
 
-/** Phase 2 · 4 — the updated backlog: every task it takes to build the architecture, and its cost. */
+/** Phase 2 · 4 — the updated backlog: the infrastructure plan's tasks, waves and estimates, all editable. */
 export default async function Stage2TasksResourcesPage() {
   let inputs: BlockInput[] = [];
   let records: TaskRecords = {};
   try {
     [inputs, records] = await Promise.all([listBlockInputs(), listTaskRecords()]);
   } catch {
-    // Keep the page usable even if the DB is unreachable: the architecture's tasks still show.
+    // Keep the page usable even if the DB is unreachable: the plan's tasks still show.
   }
 
   const link = "font-semibold text-fg underline-offset-4 hover:underline";
@@ -50,17 +50,18 @@ export default async function Stage2TasksResourcesPage() {
             Updated Backlog Tasks &amp; Resources
           </h1>
           <p className="mt-2 max-w-2xl text-sm text-muted">
-            Everything it takes to bring the architecture to life. The tasks that come out of{" "}
+            The backlog and the scope of work for bringing the architecture to life, from R&amp;D&apos;s
+            Ignis infrastructure plan. Every task from{" "}
             <Link href="/stage-2/architecture" className={link}>
               3 · Architecture
-            </Link>
-            , layer by layer, together with the items from{" "}
+            </Link>{" "}
+            and{" "}
             <Link href="/stage-2/backlog" className={link}>
               2 · Backlog
-            </Link>{" "}
-            that each layer answers — and what each one costs: a low and a high estimate in
-            person-weeks, the people and what it needs. Add items, edit them, and set status and
-            priority right here.
+            </Link>
+            , and the tasks the plan adds, with its wave, a low and a high estimate in person-weeks, and
+            what it needs. Every field can be edited; set status and priority right on the list, and add
+            items as they come up.
           </p>
         </header>
 

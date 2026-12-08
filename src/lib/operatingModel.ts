@@ -6,8 +6,6 @@
  * Client-safe (plain data).
  */
 
-import { ROLES, type RoleKey } from "./taskPlan";
-
 /* ---------- The four bodies ---------- */
 
 export type BodyKey = "steering" | "central" | "pods" | "domains";
@@ -150,23 +148,15 @@ export const PODS: { name: string; short: string; next?: boolean }[] = [
   { name: "Next pod", short: "Next", next: true },
 ];
 
-/** The domains are the same six roles the effort template in step 4 uses. */
-const DOMAIN_BRINGS: Record<RoleKey, string> = {
-  product: "Planning standard · ticket Skill",
-  design: "Design skill and gate",
-  data: "Analytics skill and gate · Philippe",
-  marketing: "Marketing skill and gate · UGC",
-  rnd: "Risk check · high-risk review",
-  ops: "Guardrails · ownership register",
-};
-
-const DOMAIN_ORDER: RoleKey[] = ["product", "design", "data", "marketing", "rnd", "ops"];
-
-export const DOMAINS: { key: RoleKey; name: string; brings: string }[] = DOMAIN_ORDER.map((key) => ({
-  key,
-  name: ROLES.find((r) => r.key === key)!.label,
-  brings: DOMAIN_BRINGS[key],
-}));
+/** The professions that hold their bar in every pod: who they are, and what each brings. */
+export const DOMAINS = [
+  { key: "product", name: "Product", brings: "Planning standard · ticket Skill" },
+  { key: "design", name: "Design", brings: "Design skill and gate" },
+  { key: "data", name: "Data & Analytics", brings: "Analytics skill and gate · Philippe" },
+  { key: "marketing", name: "Marketing", brings: "Marketing skill and gate · UGC" },
+  { key: "rnd", name: "R&D", brings: "Risk check · high-risk review" },
+  { key: "ops", name: "Ops", brings: "Guardrails · ownership register" },
+] as const;
 
 export const CENTRAL_CAPABILITIES: { name: string; text: string }[] = [
   { name: "Ignis platform", text: "Runtime · pipeline · harnesses" },

@@ -7,65 +7,98 @@ import { IGNIS_LAYERS } from "@/lib/ignisFrames";
 import {
   BLANK_FIELDS,
   MAX_DETAIL,
-  MAX_NEEDS,
   MAX_NOTES,
+  MAX_TEXT,
   MAX_TITLE,
   MAX_WEEKS,
+  OTHER_ROLES,
+  PLAN_ITEMS,
   PRIORITIES,
+  RND_ROLES,
   ROLES,
   STATUSES,
+  WAVES,
   buildPlan,
   fmtRange,
   fmtWeeks,
-  taskRange,
+  rangeOf,
+  scenarios,
+  summarize,
   type Effort,
+  type ItemRef,
   type PlanTask,
   type Priority,
   type RoleKey,
   type StatusKey,
+  type Summary,
+  type TaskDefaults,
   type TaskPatch,
   type TaskRecord,
   type TaskRecords,
   type TaskSource,
+  type WaveKey,
 } from "@/lib/taskPlan";
+import { Assumptions, TimelineView, WavesAndEffort } from "./TaskPlanSummary";
+import { LayerBadge, TAG, itemName, layerName, plural, waveDef } from "./taskPlanUi";
 
 /* -----------------------------------------------------------------------------
- * Phase 2 · 4 · Updated Backlog Tasks & Resources — every task it takes to build
- * the architecture: the tasks the architecture itself calls for, the step 2
- * backlog items each layer answers, and items added here. Every task can be
- * edited (wording, layer, status, priority) and costed as a range: low and high
- * person-weeks per role. The list groups by layer or by priority; the summary on
- * top adds the estimates up by layer and by role.
+ * Phase 2 · 4 · Updated Backlog Tasks & Resources — the backlog and the scope of
+ * work, from the Ignis infrastructure plan: every task with its wave, its plan
+ * item and a low–high estimate in person-weeks per role. Every field can be
+ * edited, a task has a status and a priority, and items can be added. The
+ * summaries (waves, plan items, layers, the calendar) are added up from the
+ * tasks, so they follow every edit.
  * -------------------------------------------------------------------------- */
 
 const POLL_MS = 15_000;
 /** The name picked on Gaps and Connections — recorded as who last edited a task. */
 const MEMBER_KEY = "shift_member";
 
-type GroupBy = "layer" | "priority";
+type View = "tasks" | "summary" | "timeline" | "assumptions";
+type GroupBy = "wave" | "layer" | "item" | "priority";
 type SourceFilter = "all" | TaskSource;
+type WaveFilter = "all" | WaveKey;
 type StatusFilter = "all" | StatusKey;
 /** "none" = tasks with no priority yet; otherwise the priority's number as text. */
 type PriorityFilter = "all" | "none" | `${Priority}`;
-type CostFilter = "all" | "estimated" | "todo";
+/** Where a task's R&D effort counts: the infrastructure plan's own estimate, additional work, or nowhere yet. */
+type EffortFilter = "all" | "core" | "extra" | "none";
 
-const GROUP_LABEL: Record<GroupBy, string> = { layer: "Layer", priority: "Priority" };
+const VIEW_LABEL: Record<View, string> = {
+  tasks: "Tasks",
+  summary: "Waves and effort",
+  timeline: "Timeline",
+  assumptions: "Assumptions",
+};
+const GROUP_LABEL: Record<GroupBy, string> = { wave: "Wave", layer: "Layer", item: "Plan item", priority: "Priority" };
 const SOURCE_LABEL: Record<TaskSource, string> = {
   architecture: "Architecture",
   backlog: "Backlog",
+  plan: "New in the plan",
   added: "Added",
 };
 
 const BLANK_RECORD: TaskRecord = { ...BLANK_FIELDS, createdAt: null, createdBy: "", updatedBy: "", updatedAt: 0 };
 
-const layerName = (n: number) => IGNIS_LAYERS[n - 1].name;
 const statusLabel = (s: StatusKey) => STATUSES.find((x) => x.key === s)!.label;
 const priorityText = (p: Priority | null) => {
   const d = PRIORITIES.find((x) => x.key === p);
   return d ? `${d.label} · ${d.name}` : "No priority";
 };
-const statusOf = (r?: TaskRecord): StatusKey => r?.status ?? "todo";
-const priorityOf = (r?: TaskRecord): Priority | null => r?.priority ?? null;
+const itemText = (i: ItemRef) => (i === "none" ? "No plan item" : `${i} · ${itemName(i)}`);
+const rnd = (t: PlanTask) => rangeOf(t, RND_ROLES);
+
+/** The fields a task takes from the plan — the ones "Back to the plan's values" restores. */
+const PLAN_FIELDS = ["title", "detail", "layer", "wave", "item", "core", "extra", "dependsOn", "drives", "needs"] as const;
+
+const sameEffort = (a: Effort, b: Effort) => ROLES.every((r) => (a[r.key] ?? 0) === (b[r.key] ?? 0));
+
+/** Has anyone changed what the plan says about this task? */
+function edited(t: PlanTask): boolean {
+  const p = t.plan;
+  if (!p) return false;
+  return PLAN_FIELDS.some((k) => t[k] !== p[k]) || !sameEffort(t.low, p.low) || !sameEffort(t.high, p.high);
+}
 
 function memberName(): string {
   try {
@@ -75,50 +108,33 @@ function memberName(): string {
   }
 }
 
-type Range = { low: number; high: number };
-
-/** A group's (or the whole plan's) numbers. Done tasks aren't counted as effort still to spend. */
-function summarize(tasks: PlanTask[], records: TaskRecords) {
-  const open = tasks.filter((t) => statusOf(records[t.id]) !== "done");
-  const byRole = {} as Record<RoleKey, Range>;
-  for (const r of ROLES) {
-    byRole[r.key] = {
-      low: open.reduce((n, t) => n + (records[t.id]?.low[r.key] ?? 0), 0),
-      high: open.reduce((n, t) => n + (records[t.id]?.high[r.key] ?? 0), 0),
-    };
-  }
-  const count = (s: StatusKey) => tasks.filter((t) => statusOf(records[t.id]) === s).length;
-  return {
-    tasks: tasks.length,
-    done: tasks.length - open.length,
-    inProgress: count("in_progress"),
-    blocked: count("blocked"),
-    open: open.length,
-    estimated: open.filter((t) => taskRange(records[t.id]).high > 0).length,
-    byRole,
-    low: open.reduce((n, t) => n + taskRange(records[t.id]).low, 0),
-    high: open.reduce((n, t) => n + taskRange(records[t.id]).high, 0),
-  };
-}
-
-type Summary = ReturnType<typeof summarize>;
-
-const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-
-/** "12 tasks · 3 done · 2 of 9 estimated · 4–6.5 person-weeks" */
+/** "12 tasks · 3 done · 40–63 R&D person-weeks · 3–6 other roles" */
 function summaryLine(s: Summary) {
-  if (s.tasks > 0 && s.open === 0) return `${plural(s.tasks, "task")} · all done`;
   return [
     plural(s.tasks, "task"),
-    s.done ? `${s.done} done` : "",
-    `${s.estimated} of ${s.open} estimated`,
-    `${fmtRange(s.low, s.high) || "0"} person-weeks`,
+    s.tasks > 0 && s.done === s.tasks ? "all done" : s.done ? `${s.done} done` : "",
+    s.rnd.high > 0 ? `${fmtRange(s.rnd)} R&D person-weeks` : "",
+    s.other.high > 0 ? `${fmtRange(s.other)} other roles` : "",
   ]
     .filter(Boolean)
     .join(" · ");
 }
 
-type Panel = { id: string } | { newIn: number };
+/** A new item starts in this layer and wave. */
+type Start = { layer: number; wave: WaveKey };
+type Panel = { id: string } | { start: Start };
+
+type Group = {
+  key: string;
+  title: React.ReactNode;
+  note: string;
+  /** Every task of the group, whatever the filters show. */
+  tasks: PlanTask[];
+  /** Where "+ Add item" on the group puts a new item. */
+  start?: Start;
+  /** Stays on the list while empty, so it can be added to. */
+  keep?: boolean;
+};
 
 /* ============================== View ============================== */
 
@@ -131,11 +147,13 @@ export default function TaskPlanView({
 }) {
   const [inputs, setInputs] = useState<BlockInput[]>(initialInputs);
   const [records, setRecords] = useState<TaskRecords>(initialRecords);
-  const [groupBy, setGroupBy] = useState<GroupBy>("layer");
+  const [view, setView] = useState<View>("tasks");
+  const [groupBy, setGroupBy] = useState<GroupBy>("wave");
   const [source, setSource] = useState<SourceFilter>("all");
+  const [wave, setWave] = useState<WaveFilter>("all");
   const [status, setStatus] = useState<StatusFilter>("all");
   const [priority, setPriority] = useState<PriorityFilter>("all");
-  const [cost, setCost] = useState<CostFilter>("all");
+  const [effort, setEffort] = useState<EffortFilter>("all");
   const [panel, setPanel] = useState<Panel | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const recordsRef = useRef(records);
@@ -204,7 +222,11 @@ export default function TaskPlanView({
   const patch = useCallback(
     async (id: string, value: TaskPatch, now = false): Promise<string | null> => {
       const before = recordsRef.current[id];
-      if (now) setRecords((m) => ({ ...m, [id]: { ...BLANK_RECORD, ...m[id], ...value } }));
+      if (now) {
+        // The selects on the list only send fields that are saved as they are sent.
+        const { low: _low, high: _high, ...fields } = value;
+        setRecords((m) => ({ ...m, [id]: { ...BLANK_RECORD, ...m[id], ...fields } }));
+      }
       // The server merges a change into what's saved, so two changes to one task
       // (priority, then status) mustn't overlap: the second would undo the first.
       const turn = (inLine.current.get(id) ?? Promise.resolve()).then(() =>
@@ -265,34 +287,64 @@ export default function TaskPlanView({
   );
 
   const plan = useMemo(() => buildPlan(inputs, records), [inputs, records]);
-  const all = useMemo(() => plan.layers.flat(), [plan]);
-  const total = useMemo(() => summarize(all, records), [all, records]);
+  const all = plan.tasks;
+  const total = useMemo(() => summarize(all), [all]);
   const open = panel && "id" in panel ? ([...all, ...plan.loose].find((t) => t.id === panel.id) ?? null) : null;
 
   const shown = (t: PlanTask) => {
-    const r = records[t.id];
     if (source !== "all" && t.source !== source) return false;
-    if (status !== "all" && statusOf(r) !== status) return false;
-    if (priority !== "all" && String(priorityOf(r) ?? "none") !== priority) return false;
-    if (cost === "all") return true;
-    const estimated = taskRange(r).high > 0;
-    // "To estimate" is the work still to cost: not done, no estimate yet.
-    return cost === "estimated" ? estimated : !estimated && statusOf(r) !== "done";
+    if (wave !== "all" && t.wave !== wave) return false;
+    if (status !== "all" && t.status !== status) return false;
+    if (priority !== "all" && String(t.priority ?? "none") !== priority) return false;
+    if (effort === "all") return true;
+    const has = rnd(t).high > 0;
+    return effort === "none" ? !has : has && t.core === (effort === "core");
   };
-  const filtered = source !== "all" || status !== "all" || priority !== "all" || cost !== "all";
+  const filtered = source !== "all" || wave !== "all" || status !== "all" || priority !== "all" || effort !== "all";
   const shownCount = all.filter(shown).length;
 
-  const priorityGroups = [...PRIORITIES.map((p) => p.key), null].map((p) => {
-    const tasks = all.filter((t) => priorityOf(records[t.id]) === p);
-    return { p, tasks, list: tasks.filter(shown) };
-  });
+  const groups: Group[] =
+    groupBy === "wave"
+      ? WAVES.map((w) => ({
+          key: w.key,
+          title: w.label,
+          note: w.name,
+          tasks: all.filter((t) => t.wave === w.key),
+          start: { layer: 1, wave: w.key },
+        }))
+      : groupBy === "layer"
+        ? IGNIS_LAYERS.map((f, i) => ({
+            key: String(i + 1),
+            title: (
+              <>
+                <LayerBadge n={i + 1} />
+                {f.name}
+              </>
+            ),
+            note: `Unlocks: ${f.unlock}`,
+            tasks: all.filter((t) => t.layer === i + 1),
+            start: { layer: i + 1, wave: "none" },
+            keep: true,
+          }))
+        : groupBy === "item"
+          ? [...PLAN_ITEMS.map((i) => i.key), "none" as const].map((key) => ({
+              key,
+              title: itemText(key),
+              note: key === "none" ? "Tasks no item of the infrastructure plan delivers." : "",
+              tasks: all.filter((t) => t.item === key),
+            }))
+          : [...PRIORITIES.map((p) => p.key), null].map((p) => ({
+              key: String(p),
+              title: priorityText(p),
+              note: p === null ? "Give these a priority to rank them." : "",
+              tasks: all.filter((t) => t.priority === p),
+            }));
 
   function exportCsv() {
     const cell = (v: string) => {
       const safe = /^[=+\-@]/.test(v) ? `'${v}` : v; // no spreadsheet formulas
       return `"${safe.replace(/"/g, '""')}"`;
     };
-    const weeks = (n: number | undefined) => (n ? fmtWeeks(n) : "");
     const rows = [
       [
         "#",
@@ -302,18 +354,22 @@ export default function TaskPlanView({
         "From",
         "Stage",
         "Added by",
+        "Wave",
+        "Plan item",
+        "Effort counts as",
         "Priority",
         "Status",
         ...ROLES.flatMap((r) => [`${r.label} · low (person-weeks)`, `${r.label} · high (person-weeks)`]),
-        "Total · low (person-weeks)",
-        "Total · high (person-weeks)",
+        "R&D · low (person-weeks)",
+        "R&D · high (person-weeks)",
+        "Additional work to be ready",
+        "Depends on",
+        "What drives the range",
         "What it needs",
         "Notes",
       ],
       ...all.map((t) => {
-        const r = records[t.id];
-        const range = taskRange(r);
-        const p = PRIORITIES.find((x) => x.key === priorityOf(r));
+        const range = rnd(t);
         return [
           t.num,
           `${t.layer} · ${layerName(t.layer)}`,
@@ -321,14 +377,22 @@ export default function TaskPlanView({
           t.detail,
           SOURCE_LABEL[t.source],
           t.input ? (blockDef(t.input.block)?.label ?? "") : "",
-          t.input?.member ?? r?.createdBy ?? "",
-          p ? `${p.label} · ${p.name}` : "",
-          statusLabel(statusOf(r)),
-          ...ROLES.flatMap((role) => (r?.high[role.key] ? [fmtWeeks(r.low[role.key] ?? 0), fmtWeeks(r.high[role.key]!)] : ["", ""])),
-          range.high ? fmtWeeks(range.low) : "",
-          weeks(range.high),
-          r?.needs ?? "",
-          r?.notes ?? "",
+          t.input?.member ?? t.createdBy,
+          waveDef(t.wave).label,
+          t.item === "none" ? "" : itemText(t.item),
+          range.high > 0 ? (t.core ? "Infrastructure plan" : "Additional work") : "",
+          t.priority === null ? "" : priorityText(t.priority),
+          statusLabel(t.status),
+          ...ROLES.flatMap((role) =>
+            t.high[role.key] ? [fmtWeeks(t.low[role.key] ?? 0), fmtWeeks(t.high[role.key]!)] : ["", ""]
+          ),
+          range.high > 0 ? fmtWeeks(range.low) : "",
+          range.high > 0 ? fmtWeeks(range.high) : "",
+          t.extra,
+          t.dependsOn,
+          t.drives,
+          t.needs,
+          t.notes,
         ];
       }),
     ];
@@ -341,170 +405,203 @@ export default function TaskPlanView({
     URL.revokeObjectURL(url);
   }
 
-  const from = (s: TaskSource) => all.filter((t) => t.source === s).length;
+  const cases = scenarios(total.core);
+  const months = (at: "low" | "mid" | "high") => cases.find((c) => c.at === at)!.months.toFixed(1);
+  const others = ROLES.filter((r) => !r.rnd && total.byRole[r.key].high > 0).map((r) => r.label.toLowerCase());
   const tiles = [
     {
-      label: "Tasks in the plan",
-      value: String(total.tasks),
-      sub: [`${from("architecture")} architecture`, `${from("backlog")} backlog`, from("added") ? `${from("added")} added` : ""]
+      label: "R&D effort · person-weeks",
+      value: fmtRange(total.rnd) || "0",
+      sub: [
+        `${fmtRange(total.core) || "0"} infrastructure plan + ${fmtRange(total.extra) || "0"} additional work`,
+        total.left.high < total.rnd.high ? `${fmtRange(total.left) || "0"} still open` : "",
+      ]
         .filter(Boolean)
         .join(" · "),
     },
-    { label: "Done", value: `${total.done} of ${total.tasks}`, sub: "" },
-    { label: "In progress", value: String(total.inProgress), sub: total.blocked ? `${total.blocked} blocked` : "" },
-    { label: "Estimated so far", value: `${total.estimated} of ${total.open}`, sub: "of the tasks not done" },
-    { label: "Effort still to spend · person-weeks", value: fmtRange(total.low, total.high) || "0", sub: "low–high" },
+    { label: "Web & backend", value: fmtRange(total.web) || "0", sub: "person-weeks, low–high" },
+    { label: "Mobile", value: fmtRange(total.mobile) || "0", sub: "person-weeks, low–high" },
+    {
+      label: "Other roles",
+      value: fmtRange(total.other) || "0",
+      sub: others.length ? `person-weeks: ${others.join(", ")}` : "person-weeks",
+    },
+    {
+      label: "Calendar time · expected",
+      value: total.core.high > 0 ? `${months("mid")} months` : "—",
+      sub: total.core.high > 0 ? `${months("low")} optimistic · ${months("high")} conservative` : "",
+    },
+    {
+      label: "Tasks",
+      value: String(total.tasks),
+      sub: [
+        `${total.done} done`,
+        total.inProgress ? `${total.inProgress} in progress` : "",
+        total.blocked ? `${total.blocked} blocked` : "",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    },
   ];
 
-  const rowProps = { records, onOpen: (id: string) => setPanel({ id }), onQuick: quick };
+  const rowProps = { onOpen: (id: string) => setPanel({ id }), onQuick: quick };
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
         {tiles.map((t) => (
           <div key={t.label} className="rounded-2xl border border-line bg-card/60 px-4 py-3">
             <div className="text-[11px] text-muted">{t.label}</div>
-            <div className="mt-0.5 text-2xl font-semibold tabular-nums text-fg">{t.value}</div>
-            {t.sub && <div className="mt-0.5 text-[11px] text-muted">{t.sub}</div>}
+            <div className="mt-0.5 whitespace-nowrap text-2xl font-semibold tabular-nums text-fg">{t.value}</div>
+            {t.sub && <div className="mt-0.5 text-[11px] leading-snug text-muted">{t.sub}</div>}
           </div>
         ))}
       </div>
 
-      <EffortByLayer plan={plan.layers} records={records} total={total} />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <Segmented label="Show" value={view} options={VIEW_LABEL} onChange={setView} />
+        <p className="text-[11.5px] text-muted">Every number on this page is added up from the tasks.</p>
+      </div>
 
-      <section className="rounded-3xl border border-line bg-card/40 p-4 sm:p-5">
-        <div className="mb-4 space-y-3">
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-fg">The tasks</h2>
-              <p className="max-w-3xl text-[12px] text-muted">
-                {`${shownCount} of ${all.length} tasks. `}
-                Set priority and status right on the list. Click a task to edit everything: wording,
-                layer, a low–high estimate in person-weeks per role, what it needs, and notes.
-              </p>
+      {view === "summary" && <WavesAndEffort tasks={all} />}
+      {view === "timeline" && <TimelineView tasks={all} />}
+      {view === "assumptions" && <Assumptions />}
+
+      {view === "tasks" && (
+        <section className="rounded-3xl border border-line bg-card/40 p-4 sm:p-5">
+          <div className="mb-4 space-y-3">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-fg">The tasks</h2>
+                <p className="max-w-3xl text-[12px] text-muted">
+                  {`${shownCount} of ${all.length} tasks. `}
+                  Set priority and status right on the list. Click a task to edit everything else: wording,
+                  layer, wave, plan item, the low–high estimate per role, what it needs and depends on, and
+                  notes.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={exportCsv}
+                  className="rounded-full border border-line bg-bg px-3 py-1.5 text-[11px] font-semibold text-fg transition hover:border-accent/50"
+                >
+                  Export CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPanel({ start: { layer: 1, wave: "none" } })}
+                  className="rounded-full bg-accent px-3.5 py-1.5 text-[11px] font-bold text-ink transition hover:brightness-110"
+                >
+                  + Add item
+                </button>
+              </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={exportCsv}
-                className="rounded-full border border-line bg-bg px-3 py-1.5 text-[11px] font-semibold text-fg transition hover:border-accent/50"
-              >
-                Export CSV
-              </button>
-              <button
-                type="button"
-                onClick={() => setPanel({ newIn: 1 })}
-                className="rounded-full bg-accent px-3.5 py-1.5 text-[11px] font-bold text-ink transition hover:brightness-110"
-              >
-                + Add item
-              </button>
+              <Segmented label="Group by" value={groupBy} options={GROUP_LABEL} onChange={setGroupBy} />
+              <Filter
+                label="From"
+                value={source}
+                onChange={setSource}
+                options={[
+                  ["all", "All"],
+                  ["architecture", "The architecture"],
+                  ["backlog", "The backlog"],
+                  ["plan", "New in the plan"],
+                  ["added", "Added here"],
+                ]}
+              />
+              <Filter
+                label="Wave"
+                value={wave}
+                onChange={setWave}
+                options={[["all", "All"], ...WAVES.map((w): [WaveFilter, string] => [w.key, w.label])]}
+              />
+              <Filter
+                label="Status"
+                value={status}
+                onChange={setStatus}
+                options={[["all", "All"], ...STATUSES.map((s): [StatusFilter, string] => [s.key, s.label])]}
+              />
+              <Filter
+                label="Priority"
+                value={priority}
+                onChange={setPriority}
+                options={[
+                  ["all", "All"],
+                  ...PRIORITIES.map((p): [PriorityFilter, string] => [`${p.key}`, `${p.label} · ${p.name}`]),
+                  ["none", "No priority"],
+                ]}
+              />
+              <Filter
+                label="R&D effort"
+                value={effort}
+                onChange={setEffort}
+                options={[
+                  ["all", "All"],
+                  ["core", "In the infrastructure plan"],
+                  ["extra", "Additional work"],
+                  ["none", "No estimate"],
+                ]}
+              />
+              {filtered && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSource("all");
+                    setWave("all");
+                    setStatus("all");
+                    setPriority("all");
+                    setEffort("all");
+                  }}
+                  className="px-1 text-[11px] font-semibold text-muted underline-offset-4 hover:text-fg hover:underline"
+                >
+                  Clear filters
+                </button>
+              )}
             </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Segmented label="Group by" value={groupBy} options={GROUP_LABEL} onChange={setGroupBy} />
-            <Filter
-              label="From"
-              value={source}
-              onChange={setSource}
-              options={[["all", "All"], ["architecture", "The architecture"], ["backlog", "The backlog"], ["added", "Added here"]]}
-            />
-            <Filter
-              label="Status"
-              value={status}
-              onChange={setStatus}
-              options={[["all", "All"], ...STATUSES.map((s): [StatusFilter, string] => [s.key, s.label])]}
-            />
-            <Filter
-              label="Priority"
-              value={priority}
-              onChange={setPriority}
-              options={[
-                ["all", "All"],
-                ...PRIORITIES.map((p): [PriorityFilter, string] => [`${p.key}`, `${p.label} · ${p.name}`]),
-                ["none", "No priority"],
-              ]}
-            />
-            <Filter
-              label="Estimate"
-              value={cost}
-              onChange={setCost}
-              options={[["all", "All"], ["estimated", "Estimated"], ["todo", "To estimate"]]}
-            />
-            {filtered && (
-              <button
-                type="button"
-                onClick={() => {
-                  setSource("all");
-                  setStatus("all");
-                  setPriority("all");
-                  setCost("all");
-                }}
-                className="px-1 text-[11px] font-semibold text-muted underline-offset-4 hover:text-fg hover:underline"
-              >
-                Clear filters
-              </button>
+            {notice && (
+              <p role="alert" className="text-[12px] font-semibold text-drop">
+                {notice}
+              </p>
             )}
           </div>
-          {notice && (
-            <p role="alert" className="text-[12px] font-semibold text-drop">
-              {notice}
-            </p>
+
+          {shownCount === 0 ? (
+            <p className="py-8 text-center text-[12px] text-muted">No tasks match these filters.</p>
+          ) : (
+            <div className="space-y-6">
+              {groups.map((g) => {
+                const list = g.tasks.filter(shown);
+                // An empty layer still shows when nothing is filtered, so it can be added to.
+                if (!list.length && !(g.keep && !filtered && !g.tasks.length)) return null;
+                return (
+                  <TaskGroup
+                    key={g.key}
+                    title={g.title}
+                    note={g.note}
+                    summary={summarize(g.tasks)}
+                    onAdd={g.start ? () => setPanel({ start: g.start! }) : undefined}
+                    addLabel={typeof g.title === "string" ? `Add an item to ${g.title}` : `Add an item to layer ${g.key}`}
+                  >
+                    <TaskTable view={groupBy} list={list} {...rowProps} />
+                  </TaskGroup>
+                );
+              })}
+            </div>
           )}
-        </div>
+        </section>
+      )}
 
-        {shownCount === 0 ? (
-          <p className="py-8 text-center text-[12px] text-muted">No tasks match these filters.</p>
-        ) : groupBy === "layer" ? (
-          <div className="space-y-6">
-            {plan.layers.map((tasks, i) => {
-              const list = tasks.filter(shown);
-              // A layer with no tasks at all still shows when nothing is filtered, so it can be added to.
-              if (!list.length && (filtered || tasks.length)) return null;
-              return (
-                <TaskGroup
-                  key={i}
-                  title={
-                    <>
-                      <LayerBadge n={i + 1} />
-                      {layerName(i + 1)}
-                    </>
-                  }
-                  note={`Unlocks: ${IGNIS_LAYERS[i].unlock}`}
-                  summary={summarize(tasks, records)}
-                  onAdd={() => setPanel({ newIn: i + 1 })}
-                  addLabel={`Add an item to ${layerName(i + 1)}`}
-                >
-                  <TaskTable view="layer" list={list} {...rowProps} />
-                </TaskGroup>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="space-y-6">
-            {priorityGroups
-              .filter((g) => g.list.length)
-              .map((g) => (
-                <TaskGroup
-                  key={String(g.p)}
-                  title={priorityText(g.p)}
-                  note={g.p === null ? "Give these a priority to rank them." : ""}
-                  summary={summarize(g.tasks, records)}
-                >
-                  <TaskTable view="priority" list={g.list} {...rowProps} />
-                </TaskGroup>
-              ))}
-          </div>
-        )}
-      </section>
+      {view === "tasks" && plan.loose.length > 0 && (
+        <LooseItems items={plan.loose} onOpen={(id) => setPanel({ id })} onQuick={quick} />
+      )}
 
-      {plan.loose.length > 0 && <LooseItems items={plan.loose} onOpen={(id) => setPanel({ id })} onQuick={quick} />}
-
-      {panel && ("newIn" in panel || open) && (
+      {panel && ("start" in panel || open) && (
         <TaskPanel
           key={"id" in panel ? panel.id : "new"}
           task={open}
-          record={open ? records[open.id] : undefined}
-          startLayer={"newIn" in panel ? panel.newIn : 1}
+          start={"start" in panel ? panel.start : { layer: 1, wave: "none" }}
           onPatch={patch}
           onCreate={create}
           onDelete={remove}
@@ -562,7 +659,7 @@ function Segmented<T extends string>({
   onChange: (v: T) => void;
 }) {
   return (
-    <div role="radiogroup" aria-label={label} className="flex rounded-full border border-line bg-bg p-0.5">
+    <div role="radiogroup" aria-label={label} className="flex flex-wrap rounded-2xl border border-line bg-bg p-0.5 sm:rounded-full">
       {(Object.keys(options) as T[]).map((k) => (
         <button
           key={k}
@@ -582,15 +679,6 @@ function Segmented<T extends string>({
   );
 }
 
-/** A layer's number, the same on the summary and on the task groups. */
-function LayerBadge({ n }: { n: number }) {
-  return (
-    <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full border border-line bg-bg text-[11px] font-semibold tabular-nums text-fg">
-      {n}
-    </span>
-  );
-}
-
 /** Stage identity: a colored dot beside ink text. */
 function StageDot({ block }: { block: string }) {
   const b = blockDef(block);
@@ -602,8 +690,6 @@ function StageDot({ block }: { block: string }) {
     </span>
   );
 }
-
-const TAG = "inline-flex items-center rounded border px-1.5 py-px text-[9.5px] font-bold uppercase tracking-wide";
 
 /** Where a task stands, as a dot: a ring until it starts, then filled. Always beside its label. */
 function StatusDot({ status }: { status: StatusKey }) {
@@ -667,98 +753,9 @@ function StatusSelect({ value, label, onChange }: { value: StatusKey; label: str
   );
 }
 
-/* ============================== Effort by layer ============================== */
-
-/** The cost summary: person-weeks per layer and per role, low–high, as far as it's been estimated. */
-function EffortByLayer({ plan, records, total }: { plan: PlanTask[][]; records: TaskRecords; total: Summary }) {
-  const rows = plan.map((tasks, i) => ({ n: i + 1, ...summarize(tasks, records) }));
-  const max = Math.max(...rows.map((r) => r.high));
-  const num = (v: Range) => fmtRange(v.low, v.high) || <span className="text-muted/60">—</span>;
-  const width = (v: number) => (max ? `${(v / max) * 100}%` : 0);
-
-  return (
-    <section className="rounded-3xl border border-line bg-card/40 p-4 sm:p-5">
-      <div className="mb-3">
-        <h2 className="text-base font-semibold text-fg">Effort by layer</h2>
-        <p className="text-[12px] text-muted">
-          Person-weeks per role, as a low–high range, added up from the estimates below. Done tasks
-          aren&apos;t counted. On the bar, the solid part is the low estimate and the light part runs up to
-          the high one.
-        </p>
-      </div>
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[940px] text-left text-[12.5px]">
-          <thead>
-            <tr className="text-[10px] uppercase tracking-[0.12em] text-muted">
-              <th className="px-2 py-1 font-semibold">Layer</th>
-              <th className="px-2 py-1 text-right font-semibold">Tasks</th>
-              <th className="px-2 py-1 text-right font-semibold">Estimated</th>
-              {ROLES.map((r) => (
-                <th key={r.key} className="px-2 py-1 text-right font-semibold">
-                  {r.label}
-                </th>
-              ))}
-              <th className="w-36 px-2 py-1 text-right font-semibold">Total</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.n} className="border-t border-line/50">
-                <td className="px-2 py-2">
-                  <span className="flex items-center gap-2 font-medium text-fg">
-                    <LayerBadge n={r.n} />
-                    {layerName(r.n)}
-                  </span>
-                </td>
-                <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-fg">
-                  {r.tasks}
-                  {r.done > 0 && <span className="text-muted"> · {r.done} done</span>}
-                </td>
-                <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-muted">
-                  {r.estimated} of {r.open}
-                </td>
-                {ROLES.map((role) => (
-                  <td key={role.key} className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-fg">
-                    {num(r.byRole[role.key])}
-                  </td>
-                ))}
-                <td className="px-2 py-2 text-right">
-                  <div className="whitespace-nowrap font-semibold tabular-nums text-fg">{num(r)}</div>
-                  <div className="relative mt-1 h-1 overflow-hidden rounded-full bg-line/60" aria-hidden>
-                    <div className="absolute inset-y-0 right-0 rounded-full bg-accent/40" style={{ width: width(r.high) }} />
-                    <div className="absolute inset-y-0 right-0 rounded-full bg-accent" style={{ width: width(r.low) }} />
-                  </div>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-          <tfoot>
-            <tr className="border-t border-line font-semibold text-fg">
-              <td className="px-2 py-2">All layers</td>
-              <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">
-                {total.tasks}
-                {total.done > 0 && <span className="font-normal text-muted"> · {total.done} done</span>}
-              </td>
-              <td className="whitespace-nowrap px-2 py-2 text-right font-normal tabular-nums text-muted">
-                {total.estimated} of {total.open}
-              </td>
-              {ROLES.map((role) => (
-                <td key={role.key} className="whitespace-nowrap px-2 py-2 text-right tabular-nums">
-                  {num(total.byRole[role.key])}
-                </td>
-              ))}
-              <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{num(total)}</td>
-            </tr>
-          </tfoot>
-        </table>
-      </div>
-    </section>
-  );
-}
-
 /* ============================== Task list ============================== */
 
-/** A group on the list — a layer, or a priority — with its numbers. */
+/** A group on the list — a wave, a layer, a plan item or a priority — with its numbers. */
 function TaskGroup({
   title,
   note,
@@ -800,7 +797,6 @@ function TaskGroup({
 }
 
 type RowProps = {
-  records: TaskRecords;
   onOpen: (id: string) => void;
   onQuick: (id: string, value: TaskPatch) => void;
 };
@@ -810,18 +806,19 @@ function TaskTable({ view, list, ...row }: { view: GroupBy; list: PlanTask[] } &
   const th = "px-2 py-1 font-semibold";
   return (
     <div className="overflow-x-auto">
-      <table className="w-full min-w-[1060px] table-fixed text-left text-[12.5px]">
+      <table className="w-full min-w-[1180px] table-fixed text-left text-[12.5px]">
         <thead>
           <tr className="text-[10px] uppercase tracking-[0.12em] text-muted">
             <th className={`${th} w-11`}>#</th>
-            <th className={`${th} ${view === "layer" ? "w-[30%]" : ""}`}>Task</th>
-            {view === "priority" && <th className={`${th} w-48`}>Layer</th>}
-            <th className={`${th} w-28`}>From</th>
+            <th className={th}>Task</th>
+            {view !== "wave" && <th className={`${th} w-[6.5rem]`}>Wave</th>}
             <th className={`${th} w-[7.5rem]`}>Priority</th>
             <th className={`${th} w-32`}>Status</th>
-            <th className={`${th} w-28 whitespace-nowrap text-right`}>Person-weeks</th>
-            <th className={`${th} w-40`}>Who</th>
-            {view === "layer" && <th className={th}>What it needs</th>}
+            <th className={`${th} w-16 text-right`}>Mobile</th>
+            <th className={`${th} w-16 text-right`}>Web</th>
+            <th className={`${th} w-[6.5rem]`}>Other roles</th>
+            {view !== "item" && <th className={`${th} w-12`}>Item</th>}
+            <th className={`${th} w-[24%]`}>Additional work, needs, depends on</th>
           </tr>
         </thead>
         <tbody>
@@ -834,75 +831,64 @@ function TaskTable({ view, list, ...row }: { view: GroupBy; list: PlanTask[] } &
   );
 }
 
-function TaskRow({ view, task: t, records, onOpen, onQuick }: { view: GroupBy; task: PlanTask } & RowProps) {
-  const r = records[t.id];
-  const range = taskRange(r);
-  const done = statusOf(r) === "done";
+function TaskRow({ view, task: t, onOpen, onQuick }: { view: GroupBy; task: PlanTask } & RowProps) {
+  // Done and not-needed tasks step back, so the open work reads first.
+  const quiet = t.status === "done" || t.wave === "dropped";
+  const ink = quiet ? "text-muted" : "text-fg";
   const stop = (ev: React.MouseEvent) => ev.stopPropagation();
+  const moved = t.num !== "" && Number(t.num.split(".")[0]) !== t.layer;
+  const weeks = (role: RoleKey) =>
+    t.high[role] ? (
+      <span className={`font-semibold ${ink}`}>{fmtRange(rangeOf(t, [role]))}</span>
+    ) : (
+      <span className="text-muted/60">—</span>
+    );
   return (
     <tr onClick={() => onOpen(t.id)} className="cursor-pointer border-t border-line/50 align-top transition hover:bg-line/20">
       <td className="px-2 py-2 tabular-nums text-muted">{t.num}</td>
       <td className="px-2 py-2">
-        <button type="button" className={"text-left font-medium " + (done ? "text-muted" : "text-fg")}>
+        <button type="button" className={`text-left font-medium ${ink}`}>
           {t.title}
         </button>
         {t.detail && <div className="mt-0.5 text-[11.5px] leading-snug text-muted">{t.detail}</div>}
-      </td>
-      {view === "priority" && (
-        <td className="px-2 py-2 text-fg">
-          <span className="flex items-start gap-2">
-            <LayerBadge n={t.layer} />
-            {layerName(t.layer)}
-          </span>
-        </td>
-      )}
-      <td className="px-2 py-2 text-fg">
-        <span className="flex flex-col items-start gap-1">
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted">
           <SourceTag source={t.source} />
-          {t.input && (
-            <span className="text-[11.5px] text-muted">
-              <StageDot block={t.input.block} />
-            </span>
-          )}
-          {t.source === "added" && r?.createdBy && <span className="text-[11.5px] text-muted">by {r.createdBy}</span>}
-        </span>
+          {t.input && <StageDot block={t.input.block} />}
+          {t.source === "added" && t.createdBy && <span>by {t.createdBy}</span>}
+          {rnd(t).high > 0 && !t.core && <span className={`${TAG} border-line bg-transparent text-fg`}>Additional work</span>}
+          {moved && <span>now in layer {t.layer}</span>}
+          {edited(t) && <span className="italic">edited</span>}
+        </div>
+      </td>
+      {view !== "wave" && <td className={`px-2 py-2 ${ink}`}>{waveDef(t.wave).label}</td>}
+      <td className="px-2 py-1.5" onClick={stop}>
+        <PrioritySelect value={t.priority} label={`Priority of “${t.title}”`} onChange={(priority) => onQuick(t.id, { priority })} />
       </td>
       <td className="px-2 py-1.5" onClick={stop}>
-        <PrioritySelect
-          value={priorityOf(r)}
-          label={`Priority of “${t.title}”`}
-          onChange={(priority) => onQuick(t.id, { priority })}
-        />
+        <StatusSelect value={t.status} label={`Status of “${t.title}”`} onChange={(status) => onQuick(t.id, { status })} />
       </td>
-      <td className="px-2 py-1.5" onClick={stop}>
-        <StatusSelect value={statusOf(r)} label={`Status of “${t.title}”`} onChange={(status) => onQuick(t.id, { status })} />
-      </td>
-      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">
-        {range.high ? (
-          <span className={"font-semibold " + (done ? "text-muted" : "text-fg")}>{fmtRange(range.low, range.high)}</span>
-        ) : done ? (
-          <span className="text-muted/60">—</span>
-        ) : (
-          <span className="text-[11px] font-semibold text-fg underline decoration-accent decoration-2 underline-offset-4">Estimate</span>
-        )}
-      </td>
+      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{weeks("mobile")}</td>
+      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums">{weeks("web")}</td>
       <td className="px-2 py-2">
-        <span className="flex flex-wrap gap-1">
-          {ROLES.filter((role) => r?.high[role.key]).map((role) => (
-            <span key={role.key} className={`${TAG} border-line bg-line/40 normal-case tracking-normal text-fg`}>
-              {role.label}
-              <span className="ml-1 tabular-nums font-normal text-muted">
-                {fmtRange(r!.low[role.key] ?? 0, r!.high[role.key]!)}
-              </span>
+        <span className="flex flex-col items-start gap-1">
+          {OTHER_ROLES.filter((role) => t.high[role]).map((role) => (
+            <span key={role} className={`${TAG} border-line bg-line/40 normal-case tracking-normal text-fg`}>
+              {ROLES.find((r) => r.key === role)!.label}
+              <span className="ml-1 font-normal tabular-nums text-muted">{fmtRange(rangeOf(t, [role]))}</span>
             </span>
           ))}
         </span>
       </td>
-      {view === "layer" && (
-        <td className="px-2 py-2 text-fg">
-          <span className="line-clamp-2">{r?.needs}</span>
+      {view !== "item" && (
+        <td className="px-2 py-2 tabular-nums text-muted" title={t.item === "none" ? undefined : itemText(t.item)}>
+          {t.item === "none" ? "" : t.item}
         </td>
       )}
+      <td className="space-y-0.5 px-2 py-2 text-[12px] leading-snug">
+        {t.extra && <div className={`line-clamp-3 ${ink}`}>{t.extra}</div>}
+        {t.needs && <div className="line-clamp-2 text-muted">Needs: {t.needs}</div>}
+        {t.dependsOn && <div className="line-clamp-2 text-muted">Depends on: {t.dependsOn}</div>}
+      </td>
     </tr>
   );
 }
@@ -912,6 +898,7 @@ function SourceTag({ source }: { source: TaskSource }) {
   const look: Record<TaskSource, string> = {
     architecture: "border-accent/50 bg-accent/10",
     backlog: "border-line bg-line/40",
+    plan: "border-accent bg-transparent",
     added: "border-dashed border-muted/70 bg-transparent",
   };
   return <span className={`${TAG} ${look[source]} text-fg`}>{SOURCE_LABEL[source]}</span>;
@@ -936,13 +923,14 @@ function LooseItems({
         <span className="ml-2 text-[12px] font-normal tabular-nums text-muted">{items.length}</span>
       </summary>
       <p className="mt-1 text-[12px] text-muted">
-        Items from 2 · Backlog that this architecture doesn&apos;t answer, and anything moved out of a
-        layer. They aren&apos;t counted in the plan or its totals. Move one to a layer to bring it in.
+        Items from 2 · Backlog that the plan doesn&apos;t place, and anything moved out of a layer. They
+        aren&apos;t counted in the plan or its totals. Move one to a layer to bring it in.
       </p>
       <ul className="mt-3 divide-y divide-line/50">
         {items.map((t) => (
           <li key={t.id} className="flex flex-wrap items-center gap-x-4 gap-y-1.5 py-2 text-[12.5px]">
             <button type="button" onClick={() => onOpen(t.id)} className="min-w-[240px] flex-1 text-left text-fg hover:underline">
+              {t.num && <span className="mr-2 tabular-nums text-muted">{t.num}</span>}
               {t.title}
             </button>
             <span className="flex items-center gap-2 text-[11.5px] text-muted">
@@ -975,10 +963,17 @@ function LooseItems({
 
 /* ============================== Task panel ============================== */
 
-type Weeks = Record<RoleKey, string>;
+type Typed = Record<RoleKey, string>;
+
+/** An estimate as it is typed: one box per role, empty where the role has no work. */
+function typedFrom(low: Effort, high: Effort): { low: Typed; high: Typed } {
+  const side = (pick: Effort) =>
+    Object.fromEntries(ROLES.map((r) => [r.key, high[r.key] ? fmtWeeks(pick[r.key] ?? 0) : ""])) as Typed;
+  return { low: side(low), high: side(high) };
+}
 
 /** What's typed in the estimate, as numbers: only the roles that have one. */
-function typed(w: Weeks): Effort {
+function numbers(w: Typed): Effort {
   const out: Effort = {};
   for (const r of ROLES) if (w[r.key].trim() !== "") out[r.key] = Number(w[r.key]);
   return out;
@@ -987,36 +982,33 @@ function typed(w: Weeks): Effort {
 /** Everything about one task, as a side panel: to edit it, or to add a new one (task = null). */
 function TaskPanel({
   task: t,
-  record: r,
-  startLayer,
+  start,
   onPatch,
   onCreate,
   onDelete,
   onClose,
 }: {
   task: PlanTask | null;
-  record?: TaskRecord;
-  /** A new item starts in this layer. */
-  startLayer: number;
+  start: Start;
   onPatch: (id: string, value: TaskPatch) => Promise<string | null>;
   onCreate: (value: TaskPatch) => Promise<string | null>;
   onDelete: (id: string) => Promise<string | null>;
   onClose: () => void;
 }) {
-  const weeks = (pick: (role: RoleKey) => number | undefined) =>
-    Object.fromEntries(
-      ROLES.map((role) => [role.key, r?.high[role.key] ? fmtWeeks(pick(role.key) ?? 0) : ""])
-    ) as Weeks;
-
   const [title, setTitle] = useState(t?.title ?? "");
   const [detail, setDetail] = useState(t?.detail ?? "");
-  const [layer, setLayer] = useState(t?.layer ?? startLayer);
-  const [status, setStatus] = useState<StatusKey>(statusOf(r));
-  const [priority, setPriority] = useState<Priority | null>(priorityOf(r));
-  const [low, setLow] = useState<Weeks>(() => weeks((k) => r?.low[k]));
-  const [high, setHigh] = useState<Weeks>(() => weeks((k) => r?.high[k]));
-  const [needs, setNeeds] = useState(r?.needs ?? "");
-  const [notes, setNotes] = useState(r?.notes ?? "");
+  const [layer, setLayer] = useState(t?.layer ?? start.layer);
+  const [wave, setWave] = useState<WaveKey>(t?.wave ?? start.wave);
+  const [item, setItem] = useState<ItemRef>(t?.item ?? "none");
+  const [core, setCore] = useState(t?.core ?? false);
+  const [est, setEst] = useState(() => typedFrom(t?.low ?? {}, t?.high ?? {}));
+  const [extra, setExtra] = useState(t?.extra ?? "");
+  const [dependsOn, setDependsOn] = useState(t?.dependsOn ?? "");
+  const [drives, setDrives] = useState(t?.drives ?? "");
+  const [needs, setNeeds] = useState(t?.needs ?? "");
+  const [status, setStatus] = useState<StatusKey>(t?.status ?? "todo");
+  const [priority, setPriority] = useState<Priority | null>(t?.priority ?? null);
+  const [notes, setNotes] = useState(t?.notes ?? "");
   const [saving, setSaving] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -1042,14 +1034,45 @@ function TaskPanel({
   // The total as it will be saved: a role with one number counts it on both ends.
   const sum = ROLES.reduce(
     (n, role) => {
-      const l = low[role.key].trim() === "" ? null : Number(low[role.key]) || 0;
-      const h = high[role.key].trim() === "" ? null : Number(high[role.key]) || 0;
+      const l = est.low[role.key].trim() === "" ? null : Number(est.low[role.key]) || 0;
+      const h = est.high[role.key].trim() === "" ? null : Number(est.high[role.key]) || 0;
       return { low: n.low + (l ?? h ?? 0), high: n.high + (h ?? l ?? 0) };
     },
     { low: 0, high: 0 }
   );
+  const hasRnd = RND_ROLES.some((k) => est.low[k].trim() !== "" || est.high[k].trim() !== "");
 
-  const reworded = !!t?.original && (title.trim() !== t.original.title || detail.trim() !== t.original.detail);
+  // Does the form say something else than the plan does?
+  const p: TaskDefaults | null = t?.plan ?? null;
+  const planEst = p ? typedFrom(p.low, p.high) : null;
+  const differs =
+    !!p &&
+    (title.trim() !== p.title ||
+      detail.trim() !== p.detail ||
+      layer !== p.layer ||
+      wave !== p.wave ||
+      item !== p.item ||
+      core !== p.core ||
+      extra.trim() !== p.extra ||
+      dependsOn.trim() !== p.dependsOn ||
+      drives.trim() !== p.drives ||
+      needs.trim() !== p.needs ||
+      ROLES.some((r) => est.low[r.key] !== planEst!.low[r.key] || est.high[r.key] !== planEst!.high[r.key]));
+
+  function backToPlan() {
+    if (!p) return;
+    setTitle(p.title);
+    setDetail(p.detail);
+    setLayer(p.layer);
+    setWave(p.wave);
+    setItem(p.item);
+    setCore(p.core);
+    setEst(typedFrom(p.low, p.high));
+    setExtra(p.extra);
+    setDependsOn(p.dependsOn);
+    setDrives(p.drives);
+    setNeeds(p.needs);
+  }
 
   async function submit(ev: React.FormEvent) {
     ev.preventDefault();
@@ -1060,9 +1083,24 @@ function TaskPanel({
       return;
     }
     setSaving(true);
-    const value: TaskPatch = { title: clean, detail, status, priority, low: typed(low), high: typed(high), needs, notes };
-    // An untouched layer isn't sent, so a task that was never moved keeps following its default.
-    if (!t || layer !== t.layer) value.layer = layer;
+    // Everything is sent; the server keeps only what differs from the plan.
+    const value: TaskPatch = {
+      title: clean,
+      detail,
+      layer,
+      wave,
+      item,
+      core,
+      low: numbers(est.low),
+      high: numbers(est.high),
+      extra,
+      dependsOn,
+      drives,
+      needs,
+      status,
+      priority,
+      notes,
+    };
     const err = t ? await onPatch(t.id, value) : await onCreate(value);
     setSaving(false);
     if (err) setError(err.charAt(0).toUpperCase() + err.slice(1));
@@ -1087,6 +1125,25 @@ function TaskPanel({
 
   const heading = !t ? "New item" : t.num ? `Task ${t.num} · ${layerName(t.layer)}` : "Out of the plan";
 
+  const texts = [
+    {
+      id: "task-extra",
+      name: "Additional work to be ready",
+      value: extra,
+      set: setExtra,
+      hint: "What else it takes to be ready — or why it isn't needed, or what is unclear",
+    },
+    { id: "task-depends", name: "Depends on", value: dependsOn, set: setDependsOn, hint: "The tasks that have to come first" },
+    {
+      id: "task-drives",
+      name: "What drives the range",
+      value: drives,
+      set: setDrives,
+      hint: "What makes the estimate land low or high",
+    },
+    { id: "task-needs", name: "What it needs", value: needs, set: setNeeds, hint: "Tools, licences, access, vendors, data…" },
+  ];
+
   // Portal: keeps the panel above the page whatever its containers do. Below the
   // present-mode controls (z-40), so those stay usable while presenting.
   return createPortal(
@@ -1098,7 +1155,7 @@ function TaskPanel({
         role="dialog"
         aria-modal="true"
         aria-label={t ? `Edit — ${t.title}` : "Add an item"}
-        className="relative h-full w-full max-w-[540px] overflow-y-auto border-l border-line bg-bg shadow-2xl outline-none"
+        className="relative h-full w-full max-w-[560px] overflow-y-auto border-l border-line bg-bg shadow-2xl outline-none"
       >
         <form onSubmit={submit} className="flex min-h-full flex-col">
           <div className="sticky top-0 z-10 border-b border-line bg-bg px-5 py-4">
@@ -1120,7 +1177,8 @@ function TaskPanel({
               <p className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11.5px] text-muted">
                 <SourceTag source={t.source} />
                 {t.source === "architecture" && "From 3 · Architecture"}
-                {t.source === "added" && `Added here${r?.createdBy ? ` by ${r.createdBy}` : ""}`}
+                {t.source === "plan" && "Added by the infrastructure plan"}
+                {t.source === "added" && `Added here${t.createdBy ? ` by ${t.createdBy}` : ""}`}
                 {t.input && (
                   <>
                     From 2 · Backlog — <StageDot block={t.input.block} /> ·{" "}
@@ -1129,6 +1187,14 @@ function TaskPanel({
                       ` · connects to ${t.input.targets.map((x) => (isBlockKey(x) ? blockDef(x)!.label : x)).join(", ")}`}
                   </>
                 )}
+              </p>
+            )}
+            {differs && (
+              <p className="mt-2 text-[11.5px] text-muted">
+                Differs from the plan.{" "}
+                <button type="button" onClick={backToPlan} className="font-semibold text-fg underline-offset-4 hover:underline">
+                  Back to the plan&apos;s values
+                </button>
               </p>
             )}
           </div>
@@ -1163,35 +1229,6 @@ function TaskPanel({
                 placeholder="One or two lines on what it covers"
                 className={field}
               />
-              {reworded && (
-                <p className="mt-1.5 text-[11.5px] text-muted">
-                  Original: “{t!.original!.title}”{" "}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTitle(t!.original!.title);
-                      setDetail(t!.original!.detail);
-                    }}
-                    className="font-semibold text-fg underline-offset-4 hover:underline"
-                  >
-                    Use the original wording
-                  </button>
-                </p>
-              )}
-            </div>
-
-            <div>
-              <label htmlFor="task-layer" className={label}>
-                Layer
-              </label>
-              <select id="task-layer" value={layer} onChange={(ev) => setLayer(Number(ev.target.value))} className={field}>
-                {IGNIS_LAYERS.map((f, i) => (
-                  <option key={f.name} value={i + 1}>
-                    {i + 1} · {f.name}
-                  </option>
-                ))}
-                <option value={0}>Out of the plan</option>
-              </select>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -1227,6 +1264,48 @@ function TaskPanel({
               </div>
             </div>
 
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label htmlFor="task-layer" className={label}>
+                  Layer
+                </label>
+                <select id="task-layer" value={layer} onChange={(ev) => setLayer(Number(ev.target.value))} className={field}>
+                  {IGNIS_LAYERS.map((f, i) => (
+                    <option key={f.name} value={i + 1}>
+                      {i + 1} · {f.name}
+                    </option>
+                  ))}
+                  <option value={0}>Out of the plan</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="task-wave" className={label}>
+                  Wave
+                </label>
+                <select id="task-wave" value={wave} onChange={(ev) => setWave(ev.target.value as WaveKey)} className={field}>
+                  {WAVES.map((w) => (
+                    <option key={w.key} value={w.key}>
+                      {w.label} · {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="task-item" className={label}>
+                Plan item that delivers it
+              </label>
+              <select id="task-item" value={item} onChange={(ev) => setItem(ev.target.value as ItemRef)} className={field}>
+                <option value="none">No plan item</option>
+                {PLAN_ITEMS.map((i) => (
+                  <option key={i.key} value={i.key}>
+                    {i.key} · {i.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <fieldset>
               <legend className={label}>Estimate · person-weeks per role</legend>
               <div className="overflow-hidden rounded-xl border border-line">
@@ -1238,12 +1317,7 @@ function TaskPanel({
                 {ROLES.map((role) => (
                   <div key={role.key} className={`${estimateRow} border-t border-line/60 py-1.5`}>
                     <span className="text-[12.5px] text-fg">{role.label}</span>
-                    {(
-                      [
-                        ["low", low, setLow],
-                        ["high", high, setHigh],
-                      ] as const
-                    ).map(([end, value, set]) => (
+                    {(["low", "high"] as const).map((end) => (
                       <input
                         key={end}
                         type="number"
@@ -1252,8 +1326,8 @@ function TaskPanel({
                         min={0}
                         max={MAX_WEEKS}
                         step={0.5}
-                        value={value[role.key]}
-                        onChange={(ev) => set((w) => ({ ...w, [role.key]: ev.target.value }))}
+                        value={est[end][role.key]}
+                        onChange={(ev) => setEst((w) => ({ ...w, [end]: { ...w[end], [role.key]: ev.target.value } }))}
                         placeholder="0"
                         className={weeksInput}
                       />
@@ -1270,22 +1344,42 @@ function TaskPanel({
                 Low is the case where it goes smoothly, high the cautious one. A single number counts for
                 both. Leave a role empty if it has no work on this task.
               </p>
+              <label className="mt-3 flex items-start gap-2 text-[12.5px] text-fg">
+                <input
+                  type="checkbox"
+                  checked={core}
+                  onChange={(ev) => setCore(ev.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                />
+                <span>
+                  The mobile and web effort is part of the infrastructure plan&apos;s own estimate
+                  <span className="block text-[11.5px] text-muted">
+                    {core
+                      ? "It counts in the calendar view and on the timeline."
+                      : hasRnd
+                        ? "Unticked, it counts as additional work: in the totals, not on the timeline."
+                        : "Unticked, any mobile or web effort counts as additional work."}
+                  </span>
+                </span>
+              </label>
             </fieldset>
 
-            <div>
-              <label htmlFor="task-needs" className={label}>
-                What it needs
-              </label>
-              <textarea
-                id="task-needs"
-                rows={3}
-                maxLength={MAX_NEEDS}
-                value={needs}
-                onChange={(ev) => setNeeds(ev.target.value)}
-                placeholder="Tools, licences, access, vendors, budget…"
-                className={field}
-              />
-            </div>
+            {texts.map((x) => (
+              <div key={x.id}>
+                <label htmlFor={x.id} className={label}>
+                  {x.name}
+                </label>
+                <textarea
+                  id={x.id}
+                  rows={2}
+                  maxLength={MAX_TEXT}
+                  value={x.value}
+                  onChange={(ev) => x.set(ev.target.value)}
+                  placeholder={x.hint}
+                  className={field}
+                />
+              </div>
+            ))}
 
             <div>
               <label htmlFor="task-notes" className={label}>
@@ -1297,7 +1391,7 @@ function TaskPanel({
                 maxLength={MAX_NOTES}
                 value={notes}
                 onChange={(ev) => setNotes(ev.target.value)}
-                placeholder="Assumptions, dependencies, open questions…"
+                placeholder="Assumptions, open questions, decisions…"
                 className={field}
               />
             </div>
@@ -1328,8 +1422,8 @@ function TaskPanel({
                     <span role="alert" className="font-semibold text-drop">
                       {error}
                     </span>
-                  ) : r?.updatedAt ? (
-                    `Last edited${r.updatedBy ? ` by ${r.updatedBy}` : ""} · ${new Date(r.updatedAt).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}`
+                  ) : t?.updatedAt ? (
+                    `Last edited${t.updatedBy ? ` by ${t.updatedBy}` : ""} · ${new Date(t.updatedAt).toLocaleDateString("en-GB", { day: "numeric", month: "short" })}`
                   ) : t ? (
                     "Not edited yet"
                   ) : (

@@ -3,7 +3,8 @@
  *
  * One row per task that someone has touched, in `task_estimates` (the table's
  * name is from when it only held estimates). An item added on the page lives
- * here entirely; an architecture or backlog task has a row only once it's edited.
+ * here entirely; a plan or backlog task has a row only once it's edited, and the
+ * row holds only what differs from the plan.
  */
 
 import { row, rows, run } from "./db";
@@ -11,12 +12,16 @@ import { MAX_MEMBER } from "./buildingBlocks";
 import { genId } from "./buildingBlocksDb";
 import {
   ADDED_PREFIX,
-  ARCH_TASKS,
+  BLANK_DEFAULTS,
   BLANK_FIELDS,
   MAX_ADDED,
+  STORED_VERSION,
   applyPatch,
   isAddedTaskId,
+  planSeed,
   readStored,
+  seedDefaults,
+  type TaskDefaults,
   type TaskFields,
   type TaskRecord,
   type TaskRecords,
@@ -71,9 +76,25 @@ async function write(
     `INSERT INTO task_estimates (task_id, data, updated_by, updated_at) VALUES (?, ?, ?, ?)
      ON CONFLICT(task_id) DO UPDATE SET
        data = excluded.data, updated_by = excluded.updated_by, updated_at = excluded.updated_at`,
-    [id, JSON.stringify({ ...fields, ...created }), member || null, now]
+    [id, JSON.stringify({ v: STORED_VERSION, ...fields, ...created }), member || null, now]
   );
   return { ...fields, ...created, updatedBy: member, updatedAt: now };
+}
+
+/**
+ * What the plan says about a task — the values its fields fall back to. null when
+ * there's no such task. An added item has no plan values: its title is its own.
+ */
+async function defaultsFor(id: string, exists: boolean): Promise<TaskDefaults | null> {
+  if (isAddedTaskId(id)) return exists ? BLANK_DEFAULTS : null;
+  const seed = planSeed(id);
+  if (seed && seed.source !== "backlog") return seedDefaults(seed);
+  const input = await row<{ text: string }>(
+    "SELECT text FROM block_inputs WHERE id = ? AND kind IN ('missing', 'connect')",
+    [id]
+  );
+  if (seed) return seedDefaults(seed, input?.text);
+  return input ? { ...BLANK_DEFAULTS, title: input.text } : null;
 }
 
 export type SaveResult = { ok: true; task: TaskRecord } | { ok: false; error: string; status: number };
@@ -82,36 +103,15 @@ export type SaveResult = { ok: true; task: TaskRecord } | { ok: false; error: st
 export async function updateTask(id: string, body: Record<string, unknown>): Promise<SaveResult> {
   const saved = await row<TaskRow>("SELECT * FROM task_estimates WHERE task_id = ?", [id]);
   const existing = saved ? parseRow(saved) : null;
+  const defaults = await defaultsFor(id, !!existing);
+  if (!defaults) return { ok: false, error: "unknown task", status: 404 };
 
-  // The wording the task has when nobody edited it. An added item has none: its title is its own.
-  let original: { title: string; detail: string } | null = null;
-  if (isAddedTaskId(id)) {
-    if (!existing) return { ok: false, error: "unknown task", status: 404 };
-  } else {
-    const arch = ARCH_TASKS.find((t) => t.id === id);
-    if (arch) original = { title: arch.title, detail: arch.detail };
-    else {
-      const input = await row<{ text: string }>(
-        "SELECT text FROM block_inputs WHERE id = ? AND kind IN ('missing', 'connect')",
-        [id]
-      );
-      if (!input) return { ok: false, error: "unknown task", status: 404 };
-      original = { title: input.text, detail: "" };
-    }
-  }
-
-  const applied = applyPatch(existing ?? BLANK_FIELDS, body, { titleRequired: !original });
+  const applied = applyPatch(existing ?? BLANK_FIELDS, body, defaults, { titleRequired: isAddedTaskId(id) });
   if (!applied.ok) return { ok: false, error: applied.error, status: 400 };
-  const fields = applied.value;
-  if (original) {
-    // Saved only when it differs, so a task that was never reworded follows its source.
-    if (fields.title === original.title) fields.title = null;
-    if (fields.detail === original.detail) fields.detail = null;
-  }
 
   const task = await write(
     id,
-    fields,
+    applied.value,
     { createdAt: existing?.createdAt ?? null, createdBy: existing?.createdBy ?? "" },
     memberOf(body)
   );
@@ -122,9 +122,9 @@ export type CreateResult = { ok: true; id: string; task: TaskRecord } | { ok: fa
 
 /** Adds an item to the plan. */
 export async function createTask(body: Record<string, unknown>): Promise<CreateResult> {
-  const applied = applyPatch(BLANK_FIELDS, body, { titleRequired: true });
+  if (body.layer === undefined || body.layer === null) return { ok: false, error: "pick a layer", status: 400 };
+  const applied = applyPatch(BLANK_FIELDS, body, BLANK_DEFAULTS, { titleRequired: true });
   if (!applied.ok) return { ok: false, error: applied.error, status: 400 };
-  if (applied.value.layer === null) return { ok: false, error: "pick a layer", status: 400 };
 
   const count = await row<{ n: number }>(
     "SELECT COUNT(*) AS n FROM task_estimates WHERE substr(task_id, 1, ?) = ?",
@@ -136,11 +136,11 @@ export async function createTask(body: Record<string, unknown>): Promise<CreateR
 
   const member = memberOf(body);
   const id = genId(ADDED_PREFIX.slice(0, -1));
-  const task = await write(id, { ...applied.value, detail: applied.value.detail ?? "" }, { createdAt: Date.now(), createdBy: member }, member);
+  const task = await write(id, applied.value, { createdAt: Date.now(), createdBy: member }, member);
   return { ok: true, id, task };
 }
 
-/** Deletes an item that was added on the page. Architecture and backlog tasks can't be deleted. */
+/** Deletes an item that was added on the page. Plan and backlog tasks can't be deleted. */
 export async function deleteTask(id: string): Promise<boolean> {
   if (!isAddedTaskId(id)) return false;
   const saved = await row<{ task_id: string }>("SELECT task_id FROM task_estimates WHERE task_id = ?", [id]);

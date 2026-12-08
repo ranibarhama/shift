@@ -243,11 +243,12 @@ async function ensureSchema(db: Client) {
     CREATE INDEX IF NOT EXISTS idx_block_inputs_block ON block_inputs(block);
 
     /* Phase 2 · Step 4 task plan — one row per task someone has touched.
-     * task_id: an architecture task id (src/lib/taskPlan.ts), a block_inputs id,
-     *   or tsk_… for an item added on the page (which lives here entirely).
-     * data: JSON — wording, layer, status, priority, low and high person-weeks
-     *   per role, what the task needs, notes. Older rows hold person-days per
-     *   role and a done flag; readStored() in taskPlan.ts reads both. */
+     * task_id: a plan task id (src/lib/infraPlan.ts), a block_inputs id, or
+     *   tsk_… for an item added on the page (which lives here entirely).
+     * data: JSON with v: 2 — status, priority, notes, and whatever differs
+     *   from the plan: wording, layer, wave, plan item, low and high
+     *   person-weeks per role, needs and dependencies. Rows without v are
+     *   from before the plan; readStored() in taskPlan.ts reads both. */
     CREATE TABLE IF NOT EXISTS task_estimates (
       task_id TEXT PRIMARY KEY,
       data TEXT NOT NULL,

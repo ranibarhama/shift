@@ -41,7 +41,7 @@ export const STAGE2_STEPS: Stage2Step[] = [
     n: 4,
     slug: "tasks-resources",
     title: "Updated Backlog Tasks & Resources",
-    summary: "Every task it takes to build the architecture — from the backlog and from the architecture itself — and what each one costs.",
+    summary: "The backlog and the scope of work: every task with its wave, status, priority and a low–high estimate, and when it all lands.",
     ready: true,
   },
   {
